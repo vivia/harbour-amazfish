@@ -39,16 +39,6 @@ const char* CommunicatorV2::UUID_SERVICE_GARMIN_V1_RECV = "6a4ecd28-667b-11e3-94
 // How long to wait for the watch to answer one step of a weather exchange.
 static const int WEATHER_ACK_TIMEOUT_MS = 5000;
 
-// Upper bound for one classic GFDI download. The root directory is all we ask
-// for so far; FIT files need their own bound when the per-file pull is added.
-static const qint32 MAX_TRANSFER_BYTES = 1024 * 1024;
-
-const char* STAMP_ACTIVITY = "device/lastactivityfilestamp";
-const char* STAMP_SLEEP = "device/lastsleepfilestamp";
-const char* STAMP_HRV = "device/lasthrvfilestamp";
-const char* STAMP_MONITOR = "device/lastmonitorfilestamp";
-const char* STAMP_METRICS = "device/lastmetricsfilestamp";
-
 // =============================================================================
 // CommunicatorV2
 // =============================================================================
@@ -62,15 +52,8 @@ CommunicatorV2::CommunicatorV2(const QString &path, QObject* parent)
     connect(this, &QBLEService::characteristicRead, this, &CommunicatorV2::characteristicRead);
     // add protobuf Handler
     mProtobufHandler = QSharedPointer<ProtobufHandler>(new ProtobufHandler(this));
-
+    mFileHandler = QSharedPointer<GarminFileHandler>(new GarminFileHandler(this,qobject_cast<GarminDevice *>(m_device)));
     mState->cobsCodec=new CobsCoDec(this);
-
-    mFileCategories.append(FileCategory { DIR_TYPE_FIT, DIR_SUBTYPE_ACTIVITY, "activity", STAMP_ACTIVITY, {} });
-    mFileCategories.append(FileCategory { DIR_TYPE_FIT, DIR_SUBTYPE_SLEEP, "sleep", STAMP_SLEEP, {} });
-    mFileCategories.append(FileCategory { DIR_TYPE_FIT, DIR_SUBTYPE_HRV, "hrv", STAMP_HRV, {} });
-    mFileCategories.append(FileCategory { DIR_TYPE_FIT, DIR_SUBTYPE_MONITOR, "monitor", STAMP_MONITOR, {} });
-    mFileCategories.append(FileCategory { DIR_TYPE_FIT, DIR_SUBTYPE_METRICS, "metrics", STAMP_METRICS, {} });
-
     onConnectionStateChange(true);
 }
 
@@ -438,18 +421,6 @@ void CommunicatorV2::onSynchronizationReceived(const SynchronizationMessage& msg
              << hex << msg.fileTypeBitmask;
 }
 
-bool CommunicatorV2::requestDirectoryListing()
-{
-    if (mFileTransferState != FileTransferState::Idle) {
-        qDebug() << Q_FUNC_INFO << "Garmin: a file transfer is already running, ignoring the request";
-        return false;
-    }
-    // The root directory is fileIndex 0. The watch answers with the size it wants to send.
-    mFileTransferState = FileTransferState::WaitingDirStatus;
-    sendMessage("DOWNLOAD REQUEST", GfdiMessageGenerator::downloadRequest(0, 0));
-    return true;
-}
-
 void CommunicatorV2::onFilterStatusReceived(const FilterStatusMessage& msg) {
     qDebug() << Q_FUNC_INFO << "Garmin: filter status" << static_cast<int>(msg.status)
              << "filter type" << msg.filterType;
@@ -457,236 +428,12 @@ void CommunicatorV2::onFilterStatusReceived(const FilterStatusMessage& msg) {
         return;
     }
     // The filter was accepted: ask for the root directory.
-    requestDirectoryListing();
+    mFileHandler->requestDirectoryListing();
 }
 
 void CommunicatorV2::onDownloadRequestStatus(quint8 status, quint8 downloadStatus, qint32 fileSize)
 {
-    qDebug() << Q_FUNC_INFO << "Garmin: download status" << status << downloadStatus << "size" << fileSize;
-    const bool forDirectory = mFileTransferState == FileTransferState::WaitingDirStatus;
-    if (!forDirectory && mFileTransferState != FileTransferState::WaitingFileStatus) {
-        return;
-    }
-    if (status != quint8(Status::Ack) || downloadStatus != 0) {
-        qDebug() << Q_FUNC_INFO << "Garmin: watch refused the download";
-        mFileTransferState = FileTransferState::Idle;
-        return;
-    }
-    if (fileSize < 0 || fileSize > MAX_TRANSFER_BYTES) {
-        qDebug() << Q_FUNC_INFO << "Garmin: implausible size" << fileSize;
-        clearPendingFiles();
-        mFileTransferState = FileTransferState::Idle;
-        return;
-    }
-    if (fileSize == 0) {
-        qDebug() << Q_FUNC_INFO << "Garmin: watch reports an empty" << (forDirectory ? "directory" : "file");
-        clearPendingFiles();
-        mFileTransferState = FileTransferState::Idle;
-        return;
-    }
-    QString name = QStringLiteral("directory.bin");
-    if (!forDirectory) {
-        const DirectoryEntry& entry = mRequestedEntry;
-        const QString category = QLatin1String(categoryName(mRequestedCategory));
-        name = QStringLiteral("%1-%2-%3.fit").arg(category).arg(entry.fileNumber).arg(entry.timestamp);
-    }
-    mFileBytes.clear();
-    mFileExpectedSize = fileSize;
-    mFileRunningCrc = 0;
-    openDebugFile(name);
-    mFileTransferState = forDirectory ? FileTransferState::ReceivingDir : FileTransferState::ReceivingFile;
-}
-
-void CommunicatorV2::onFileTransferDataReceived(const FileTransferDataChunk& chunk)
-{
-    if (mFileTransferState != FileTransferState::ReceivingDir
-        && mFileTransferState != FileTransferState::ReceivingFile) {
-        qDebug() << Q_FUNC_INFO << "Garmin: file chunk while not receiving, dropping";
-        return;
-    }
-    if (chunk.dataOffset != qint32(mFileBytes.size())) {
-        qDebug() << Q_FUNC_INFO << "Garmin: chunk offset mismatch, expected" << mFileBytes.size()
-                 << "got" << chunk.dataOffset;
-        mFileOut.close();
-        clearPendingFiles();
-        mFileTransferState = FileTransferState::Idle;
-        mFileBytes.clear();
-        return;
-    }
-    // The crc in the chunk covers every file byte up to and including this chunk.
-    const quint16 runningCrc = computeCrc16(mFileRunningCrc, chunk.bytes);
-    if (runningCrc != chunk.crc) {
-        qDebug() << Q_FUNC_INFO << "Garmin: chunk crc mismatch at offset" << chunk.dataOffset
-                 << "computed" << QString::number(runningCrc, 16)
-                 << "watch said" << QString::number(chunk.crc, 16);
-        mFileOut.close();
-        clearPendingFiles();
-        mFileTransferState = FileTransferState::Idle;
-        mFileBytes.clear();
-        return;
-    }
-    mFileRunningCrc = runningCrc;
-    mFileBytes.append(chunk.bytes);
-    if (mFileOut.isOpen() && mFileOut.write(chunk.bytes) != chunk.bytes.size()) {
-        // A failing debug copy must not abort the transfer itself.
-        qDebug() << Q_FUNC_INFO << "Garmin: debug write failed" << mFileOut.errorString();
-        mFileOut.close();
-    }
-    // Status frame for the chunk: echoed message id, ack, transfer status OK, then the number
-    // of bytes we have received so far.
-    QByteArray r;
-    writeU16le(r, quint16(MessageId::FileTransferData));
-    r.append(char(Status::Ack)); // Status: ACK
-    r.append(char(0x00)); // TransferStatus: OK
-    writeU32le(r, quint32(mFileBytes.size()));
-    sendMessage("CHUNK ACK", wrapInGfdiEnvelope(MessageId::Response, r));
-    if (mFileBytes.size() < mFileExpectedSize) {
-        return;
-    }
-    mFileOut.close();
-    qDebug() << Q_FUNC_INFO << "Garmin: file complete," << mFileBytes.size()
-             << "bytes, running crc" << QString::number(mFileRunningCrc, 16);
-    if (!mFileTransferPath.isEmpty()) {
-        qDebug() << Q_FUNC_INFO << "Garmin: saved" << mFileBytes.size() << "bytes to" << mFileTransferPath;
-    }
-    const bool wasDirectory = mFileTransferState == FileTransferState::ReceivingDir;
-    mFileTransferState = FileTransferState::Idle;
-    if (wasDirectory) {
-        logDirectoryEntries();
-        mFileBytes.clear();
-        startFileDownloads();
-        return;
-    }
-    qDebug() << Q_FUNC_INFO << "Garmin: " << categoryName(mRequestedCategory) << "file" << mRequestedEntry.fileIndex
-             << (mFileBytes.mid(8, 4) == QByteArrayLiteral(".FIT") ? "starts with .FIT"
-                                                                   : "has no .FIT magic");
-    QVector<GarminFitMessage> fitMessages;
-    QString fitError;
-    if (parseGarminFitFile(mFileBytes, fitMessages, fitError)) {
-        logGarminFitSummary(fitMessages, mFileBytes.size());
-        emit fileParsed(mRequestedEntry.dataType, mRequestedEntry.subType, mRequestedEntry.timestamp, fitMessages);
-        if (AmazfishConfig::instance()->deviceGarminDeleteDownloads()) {
-            sendMessage("SET FILE FLAG", GfdiMessageGenerator::setFileFlag(mRequestedEntry.fileIndex, FILE_FLAG_ARCHIVE));
-        }
-    } else {
-        qDebug() << Q_FUNC_INFO << "Garmin: cannot parse FIT file:" << fitError;
-    }
-    requestNextFile();
-    mFileBytes.clear();
-}
-
-QString CommunicatorV2::garminFileDir()
-{
-    QDir dir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation) + "/garmin");
-    if (!dir.exists() && !dir.mkpath(".")) {
-        qDebug() << Q_FUNC_INFO << "Garmin: cannot create" << dir.path();
-        return QString();
-    }
-    return dir.path();
-}
-
-void CommunicatorV2::openDebugFile(const QString& name)
-{
-    mFileTransferPath.clear();
-    if (!AmazfishConfig::instance()->deviceGarminSaveDownloads()) {
-        return;
-    }
-    const QString dir = garminFileDir();
-    if (dir.isEmpty()) {
-        return;
-    }
-    mFileTransferPath = dir + "/" + name;
-    mFileOut.setFileName(mFileTransferPath);
-    if (!mFileOut.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-        qDebug() << Q_FUNC_INFO << "Garmin: cannot write" << mFileTransferPath << mFileOut.errorString();
-        mFileTransferPath.clear();
-    }
-}
-
-void CommunicatorV2::logDirectoryEntries()
-{
-    if (mFileBytes.size() % 16 != 0) {
-        qDebug() << Q_FUNC_INFO << "Garmin: directory size" << mFileBytes.size() << "is not a multiple of 16";
-    }
-    mDirectory = parseDirectoryEntries(mFileBytes);
-    for (const DirectoryEntry& entry : mDirectory) {
-        const QString date = entry.timestamp == 0
-            ? QStringLiteral("none")
-            : QDateTime::fromMSecsSinceEpoch((qint64(entry.timestamp) + GARMIN_TIME_OFFSET) * 1000)
-                  .toString(Qt::ISODate);
-        qDebug() << Q_FUNC_INFO << "Garmin: dir entry" << entry.fileIndex << "type" << entry.dataType
-                 << "subtype" << entry.subType << "number" << entry.fileNumber << "flags"
-                 << QString::number(entry.specificFlags, 16) << QString::number(entry.fileFlags, 16)
-                 << "size" << entry.size << "date" << date;
-    }
-}
-
-const char* CommunicatorV2::categoryName(int index) const
-{
-    if (index < 0 || index >= mFileCategories.size()) {
-        return "unknown";
-    }
-    return mFileCategories.at(index).name;
-}
-
-void CommunicatorV2::clearPendingFiles()
-{
-    for (FileCategory& category : mFileCategories) {
-        category.pending.clear();
-    }
-}
-
-void CommunicatorV2::startFileDownloads()
-{
-    // Refill every category queue from the directory listing. Only files
-    // newer than the saved stamp are interesting. The config stamps are in
-    // seconds on the watch's own epoch, the same unit as the entry timestamp.
-    for (FileCategory& category : mFileCategories) {
-        category.pending.clear();
-        const qint32 lastStamp = AmazfishConfig::instance()->value(QLatin1String(category.stampKey)).toInt();
-        for (const DirectoryEntry& entry : mDirectory) {
-            if (entry.dataType == category.dataType && entry.subType == category.subType
-                && entry.size > 0 && entry.timestamp > lastStamp) {
-                category.pending.append(entry);
-            }
-        }
-        if (category.pending.isEmpty()) {
-            qDebug() << Q_FUNC_INFO << "Garmin: watch has no new" << category.name << "file to download";
-        }
-    }
-    requestNextFile();
-}
-
-void CommunicatorV2::requestNextFile()
-{
-    // Categories are served in the order they were registered.
-    int categoryIndex = -1;
-    for (int c = 0; c < mFileCategories.size(); ++c) {
-        if (!mFileCategories.at(c).pending.isEmpty()) {
-            categoryIndex = c;
-            break;
-        }
-    }
-    if (categoryIndex < 0) {
-        return;
-    }
-    FileCategory& category = mFileCategories[categoryIndex];
-    // Oldest first. If the connection breaks mid-queue, the next attempt
-    // continues where this one stopped.
-    int oldest = 0;
-    for (int i = 1; i < category.pending.size(); ++i) {
-        if (category.pending.at(i).timestamp < category.pending.at(oldest).timestamp) {
-            oldest = i;
-        }
-    }
-    mRequestedEntry = category.pending.at(oldest);
-    mRequestedCategory = categoryIndex;
-    category.pending.removeAt(oldest);
-    qDebug() << Q_FUNC_INFO << "Garmin: requesting" << category.name << "file" << mRequestedEntry.fileIndex
-             << "size" << mRequestedEntry.size << "," << category.pending.size() << "to go";
-    // The watch answers a download request with its own size, so ask with dataSize 0.
-    mFileTransferState = FileTransferState::WaitingFileStatus;
-    sendMessage("DOWNLOAD REQUEST", GfdiMessageGenerator::downloadRequest(mRequestedEntry.fileIndex, 0));
+    if (mFileHandler) mFileHandler->onDownloadRequestStatus(status,downloadStatus,fileSize);
 }
 
 void CommunicatorV2::onWeatherRequestReceived(const WeatherRequestMessage& msg) {
@@ -783,6 +530,11 @@ void CommunicatorV2::onWeatherTransferTimeout()
     resetWeatherTransfer();
 }
 
+void CommunicatorV2::onFileTransferDataReceived(const FileTransferDataChunk& chunk)
+{
+    if (mFileHandler) mFileHandler->onFileTransferDataReceived(chunk);
+}
+
 void CommunicatorV2::sendProtobufResponse(const QByteArray& protobufPayload, quint16 requestId)
 {
     QSharedPointer<GarminProtobufMessage> reply = mProtobufHandler->prepareProtobufResponse(protobufPayload, requestId);
@@ -851,6 +603,13 @@ void CommunicatorV2::onProtobufStatusMessageReceived(const QByteArray& data)
         sendMessage("SEND PROTOBUF FOLLOW UP", followup->getOutgoingMessage()); // send followup message if any
 }
 
+void CommunicatorV2::onTimeRequestReceived() {
+    //watch replied to timesync request, stop timout timer
+    if (mTimeSyncPending) mTimeSyncPending = false;
+    mTimeSyncTimeout->stop();
+    // trigger new timsync timer
+    mTimeSyncTimer->start();
+}
 
 void CommunicatorV2::handleNonMlrMessage(const QByteArray& data) {
     qDebug() << Q_FUNC_INFO << "Garmin: handle non MLR Message: " << data.toHex();
@@ -1081,7 +840,9 @@ void CommunicatorV2::processRegisterMlResp(const QByteArray& payload) {
 
         qDebug() << Q_FUNC_INFO << "Garmin: Inserting reliable MLR communicator for " << serviceToString(service) << ", Handle " << mlrHandle;
 
-        auto mlr = QSharedPointer<MlrCommunicator>::create(mlrHandle, 20, sendChar, this);
+        // Use the MTU based write size, as Gadgetbridge does (20 is the BLE minimum).
+        auto mlr = QSharedPointer<MlrCommunicator>::create(mlrHandle, mState->maxWriteSize, sendChar, this);
+        qDebug() << Q_FUNC_INFO << "Garmin: MLR max packet size" << mState->maxWriteSize;
         qDebug() << Q_FUNC_INFO << "Garmin: Reliable MLR communicator created";
 
         mState->mlrCommunicators.insert(mlrHandle, mlr);
@@ -1104,7 +865,10 @@ void CommunicatorV2::processRegisterMlResp(const QByteArray& payload) {
         mBatteryRequestPending = false;
         getBatteryLevel();
     }
-
+    if (mTimeSyncPending && service == Service::GFDI) {
+        mTimeSyncPending = false;
+        timeSync();
+    }
     // Register callback services
     if (!mState->serviceCallbacks.contains(service))
     {
@@ -1267,7 +1031,7 @@ void CommunicatorV2::registerServices() {
         qDebug() << "Garmin: No device configured";
     }
 
-    registerService(Service::GFDI, false); // reliable implemantation is broken, use unreliable for now
+    registerService(Service::GFDI, (qobject_cast<GarminDevice *>(m_device))->mConfig.preferReliable());
 
     if ((qobject_cast<GarminDevice *>(m_device))->supportedFeatures() &  Amazfish::Feature::FEATURE_SPO2 )
         registerService(Service::RealtimeSpo2, true);
@@ -1279,16 +1043,34 @@ void CommunicatorV2::registerServices() {
     //HRV is not shown in the GUI so no realtime info needed
     //registerService(Service::RealtimeHrv, true);
 
-    // Battery status is polled every two minutes. registerServices() runs again after a reconnect,
+    // Battery status is polled every 5 minutes. registerServices() runs again after a reconnect,
     // so create the timer once and reuse it, otherwise each cycle adds another running timer.
     if (!mBatteryTimer) {
         mBatteryTimer = new QTimer(this);
-        mBatteryTimer->setInterval(120000);
+        mBatteryTimer->setInterval(300000);
         connect(mBatteryTimer, &QTimer::timeout, this, &CommunicatorV2::getBatteryLevel);
     }
     mBatteryTimer->start();
     // No service handle exists yet, so sendMessage() would drop the request here.
     mBatteryRequestPending = true;
+
+    // Watch time is snyced every two minutes. It serves as a check whether GFDI has stalled
+    if (!mTimeSyncTimer) {
+        mTimeSyncTimer = new QTimer(this);
+        mTimeSyncTimer->setInterval(120000);
+        mTimeSyncTimer->setSingleShot(true);
+        connect(mTimeSyncTimer, &QTimer::timeout, this, &CommunicatorV2::timeSync);
+    }
+    mTimeSyncTimer->start();
+    // If timesync isn't answerd in two seconds, fire timeout function
+    // The timer is started in the timesync funciton
+    if (!mTimeSyncTimeout) {
+        mTimeSyncTimeout = new QTimer(this);
+        mTimeSyncTimeout->setInterval(2000);
+        mTimeSyncTimeout->setSingleShot(true);
+        connect(mTimeSyncTimeout, &QTimer::timeout, this, &CommunicatorV2::timeSyncTimeout);
+    }
+
     mServicesResolved=true;
 }
 
@@ -1298,10 +1080,43 @@ void CommunicatorV2::getBatteryLevel() {
     sendMessage("BATTERY STATUS REQUEST",batteryRequest->getOutgoingMessage());
 }
 
+void CommunicatorV2::timeSync()
+{
+    qDebug() << Q_FUNC_INFO << "Garmin: Sending time sync";
+    if (!mState->handleByService.contains(Service::GFDI)) {
+        qDebug() << Q_FUNC_INFO << "Garmin: No GFDI handle found";
+        //restart timer waiting for a GFDI handle
+        mTimeSyncTimer->start();
+        return;
+    }
+    QByteArray msg = GfdiMessageGenerator::systemEvent(16,0);
+    sendMessage("TIME_UPDATE",msg);
+    mTimeSyncPending = true;
+    mTimeSyncTimeout->start();
+}
+
+void CommunicatorV2::timeSyncTimeout() {
+    // Watch did not reply to a timesync request
+    // This means the GFDI handler stalled, we clos all services to request new handles
+    qDebug() << Q_FUNC_INFO << "Garmin: watch did not respong to time sync request, GFDI seems to have stalled.";
+    QByteArray msg = createCloseAllServicesMessage();
+    if (mState->characteristicSend) mState->characteristicSend->writeAsync(msg);
+    mTimeSyncPending = false;
+}
+
 void CommunicatorV2::dispose() {
     if (mBatteryTimer) {
         mBatteryTimer->stop();
     }
+    if (mTimeSyncTimeout)
+    {
+        mTimeSyncTimeout->stop();
+    }
+    if (mTimeSyncTimer)
+    {
+        mTimeSyncTimer->stop();
+    }
+    mTimeSyncPending = false;
     mState->mlrCommunicators.clear();
     mProtobufHandler->reset();
     if (mState->characteristicReceive) {
@@ -1311,7 +1126,6 @@ void CommunicatorV2::dispose() {
 
     mState->characteristicSend.reset();
     mState->characteristicReceive.reset();
-    //m_gfdiService.reset();
     mState->cobsCodec->reset();
     mIsMlProtocol = false;
     mIsReliable = false;
@@ -1321,10 +1135,6 @@ void CommunicatorV2::dispose() {
     mSendRetries = 0;
     resetWeatherTransfer();
     mHttpWeatherSeen = false;
-    mFileTransferState = FileTransferState::Idle;
-    mFileOut.close();
-    mFileBytes.clear();
-    mFileRunningCrc = 0;
     mState->mlrCommunicators.clear();
     mState->serviceByHandle.clear();
     mState->serviceCallbacks.clear();
@@ -1463,6 +1273,18 @@ QString CommunicatorV2::watchEphemerisAges() const
         ? QStringLiteral("-")
         : QString::number(mEphemerisAgeConstellations) + QStringLiteral(" s");
     return QStringLiteral("7days %1, constellations %2").arg(seven, constellations);
+}
+
+bool CommunicatorV2::fetchData()
+{
+    if (mFileHandler) return mFileHandler->fetchData();
+    else return false;
+}
+
+QString CommunicatorV2::garminFileDir()
+{
+    if (mFileHandler) return mFileHandler->garminFileDir();
+    else return QString();
 }
 
 void CommunicatorV2::saveHRVRecord()

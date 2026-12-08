@@ -37,12 +37,43 @@ const char* UUID_CHARACTERISTIC_GARMIN_GFDI_V1_RECEIVE = "6a4ecd28-667b-11e3-949
 
 const char* UUID_SERVICE_GARMIN_ML_GFDI = "6a4e2800-667b-11e3-949a-0800200c9a66";
 
+// Configuration class
+// holds config values for device settings
+GarminDeviceConfig::GarminDeviceConfig() {
+}
+
+void GarminDeviceConfig::setPreferReliable(bool reliable) {
+    if (reliable == mPreferReliable) return;
+    mPreferReliable = reliable;
+}
+
+bool GarminDeviceConfig::preferReliable() {
+    return mPreferReliable;
+}
+
+void GarminDeviceConfig::setDownloadData(bool download) {
+    if (download == mDownloadData) return;
+    mDownloadData = download;
+}
+bool GarminDeviceConfig::downloadData() {
+    return mDownloadData;
+}
+void GarminDeviceConfig::setKeepDataOnDevice(bool keepondevice) {
+    if (keepondevice == mKeepDataOnDevice) return;
+    mKeepDataOnDevice = keepDataOnDevice();
+}
+
+bool GarminDeviceConfig::keepDataOnDevice() {
+    return mKeepDataOnDevice;
+}
+
 GarminDevice::GarminDevice(const QString &pairedName, QObject *parent) : AbstractDevice(pairedName, parent)
 {
     qDebug() << Q_FUNC_INFO << pairedName;
     connect(this, &QBLEDevice::propertiesChanged, this, &GarminDevice::onPropertiesChanged, Qt::UniqueConnection);
     m_pairing= false;
 }
+
 
 Amazfish::Features GarminDevice::supportedFeatures() const
 {
@@ -55,7 +86,8 @@ Amazfish::Features GarminDevice::supportedFeatures() const
         | Amazfish::Feature::FEATURE_STEPS
         | Amazfish::Feature::FEATURE_ALERT
         | Amazfish::Feature::FEATURE_WEATHER
-        | Amazfish::Feature::FEATURE_AGPS;
+        | Amazfish::Feature::FEATURE_AGPS
+        | Amazfish::Feature::FEATURE_DEVICESETTINGS;
 
     // Sailfish OS posts x-nemo remote actions, so the reply is replayed to
     // the posting app. On Ubuntu Touch the daemon sends SMS replies through
@@ -80,6 +112,25 @@ Amazfish::DataTypes GarminDevice::supportedDataTypes() const
         | Amazfish::DataType::TYPE_SLEEP;
 }
 
+QVariantMap GarminDevice::supportedConfigItems()
+{
+    QVariantMap config;
+    config["configPage"] = "Settings-garmin.qml";
+    config["DownloadData"] = mConfig.downloadData();
+    config["KeepDataOnDevice"] = mConfig.keepDataOnDevice();
+    config["PreferReliable"] = mConfig.preferReliable();
+    return config;
+}
+
+void GarminDevice::saveConfigItems(QVariantMap config)
+{
+    qDebug() << Q_FUNC_INFO << config;
+    mConfig.setDownloadData(config["DownloadData"].toBool());
+    mConfig.setKeepDataOnDevice(config["KeepDataOnDevice"].toBool());
+    mConfig.setPreferReliable(config["PreferReliable"].toBool());
+    saveConfiguration();
+
+}
 QString GarminDevice::deviceType() const
 {
     return "garmin";
@@ -135,6 +186,19 @@ void GarminDevice::incomingCall(const QString &caller)
     else qDebug() << Q_FUNC_INFO << "Garmin: No notification handler!";
 }
 
+void GarminDevice::incomingCall(const QString &caller, const QString &number)
+{
+    qDebug() << Q_FUNC_INFO << caller;
+    if (mNotificationHandler)
+    {
+        CallSpec call;
+        call.name = caller;
+        call.number = number;
+        call.command = CallCommand::Incoming;
+        mNotificationHandler->onSetCallState(call);
+    }
+    else qDebug() << Q_FUNC_INFO << "Garmin: No notification handler!";
+}
 void GarminDevice::incomingCallEnded()
 {
     qDebug() << Q_FUNC_INFO;
@@ -288,6 +352,7 @@ QBLEService *GarminDevice::drv_createService(const QString &uuid, const QString 
         return nullptr;
     }
 
+    readConfiguration();
     QSharedPointer<CommunicatorV2> com = QSharedPointer<CommunicatorV2>::create(path, this);
     if (com) {
         mCommunicator = com;
@@ -296,13 +361,12 @@ QBLEService *GarminDevice::drv_createService(const QString &uuid, const QString 
         qDebug() << Q_FUNC_INFO << "Garmin: Adding notification handler";
         if (!mNotificationHandler)
             mNotificationHandler = QSharedPointer<GarminNotificationHandler>::create(mCommunicator);
-        connect(com.data(), &CommunicatorV2::NotificationDataRequested, mNotificationHandler.data(), &GarminNotificationHandler::onNotificationDataRequested);
+       connect(com.data(), &CommunicatorV2::NotificationDataRequested, mNotificationHandler.data(), &GarminNotificationHandler::onNotificationDataRequested);
         connect(com.data(), &CommunicatorV2::NotificationPerformAction, mNotificationHandler.data(), &GarminNotificationHandler::onNotificationPerformAction);
         connect(mNotificationHandler.data(), &GarminNotificationHandler::acceptIncomingCall, this, &GarminDevice::onAnswerCallEvent);
         connect(mNotificationHandler.data(), &GarminNotificationHandler::rejectIncomingCall, this, &GarminDevice::onRejectCallEvent);
         connect(mNotificationHandler.data(), &GarminNotificationHandler::notificationReplyRequested, this, &GarminDevice::onNotificationReplyRequested);
         connect(com.data(), &CommunicatorV2::weatherRequestReceived, this, &GarminDevice::onWeatherRequestReceived, Qt::UniqueConnection);
-        connect(com.data(), &CommunicatorV2::fileParsed, this, &GarminDevice::onFileParsed, Qt::UniqueConnection);
         connect(com.data(), &CommunicatorV2::findPhoneRequested, this, &GarminDevice::onFindPhoneRequested, Qt::UniqueConnection);
         connect(com.data(), &CommunicatorV2::findPhoneCancelled, this, &GarminDevice::onFindPhoneCancelled, Qt::UniqueConnection);
         connect(com.data(), &CommunicatorV2::musicControlCommand, this, &GarminDevice::onMusicControlCommand, Qt::UniqueConnection);
@@ -383,108 +447,18 @@ void GarminDevice::sendWeatherToWatch()
 
 void GarminDevice::fetchData(Amazfish::DataTypes dataTypes)
 {
+    if (!mCommunicator) return;
+    /*
     if (!(dataTypes & Amazfish::DataType::TYPE_ACTIVITY) || !mCommunicator) {
         return;
     }
-    // The watch answers with a file list; the newest activity is what we want from it.
-    if (!mCommunicator->requestDirectoryListing()) {
-        emit message(tr("An operation is currently running, please try later"));
-    }
-}
+    */
+    // As we do not filter in the fetchData() operation, we should continue no matter what data type is requested
+    // Get Data from Debug Data requests DataType None, for example
 
-void GarminDevice::onFileParsed(quint8 type, quint8 subType, qint32 stamp, const QVector<GarminFitMessage>& messages)
-{
-    // The communicator only queues files newer than the saved stamp. The stamp
-    // is in seconds on the watch's own epoch.
-    if (type == DIR_TYPE_FIT && subType == DIR_SUBTYPE_SLEEP) {
-        QVector<GarminSleepSample> samples;
-        QDateTime assessmentStart;
-        int score = 0;
-        buildGarminSleepSamples(messages, samples);
-        buildGarminSleepAssessment(messages, assessmentStart, score);
-        if (samples.isEmpty() && !assessmentStart.isValid()) {
-            // A rest detection with no stages and no score: nothing to store,
-            // but the file is done with. Advance the stamp so it is not
-            // fetched again on every sync.
-            qDebug() << Q_FUNC_INFO << "Garmin: sleep file has no stages and no score, skipping";
-            AmazfishConfig::instance()->setValue(STAMP_SLEEP, stamp);
-            return;
-        }
-        if (saveSleepData(samples, assessmentStart, score)) {
-            AmazfishConfig::instance()->setValue(STAMP_SLEEP, stamp);
-        }
-        return;
-    }
-    if (type == DIR_TYPE_FIT && subType == DIR_SUBTYPE_HRV) {
-        QVector<GarminHrvSample> samples;
-        buildGarminHrvSamples(messages, samples);
-        if (samples.isEmpty()) {
-            // A file with no 5 minute values: nothing to store, but the file
-            // is done with. Advance the stamp so it is not fetched again.
-            qDebug() << Q_FUNC_INFO << "Garmin: hrv file has no values, skipping";
-            AmazfishConfig::instance()->setValue(STAMP_HRV, stamp);
-            return;
-        }
-        if (saveHrvData(samples)) {
-            AmazfishConfig::instance()->setValue(STAMP_HRV, stamp);
-        }
-        return;
-    }
-    if (type == DIR_TYPE_FIT && subType == DIR_SUBTYPE_MONITOR) {
-        QVector<GarminMonitorSample> samples;
-        QVector<GarminSpo2Sample> spo2Samples;
-        QVector<GarminStressSample> stressSamples;
-        QVector<GarminDailyCaloriesSample> caloriesSamples;
-        buildGarminMonitorSamples(messages, samples);
-        buildGarminSpo2Samples(messages, spo2Samples);
-        buildGarminStressSamples(messages, stressSamples);
-        buildGarminDailyCaloriesSamples(messages, caloriesSamples);
-        if (samples.isEmpty() && spo2Samples.isEmpty() && stressSamples.isEmpty() && caloriesSamples.isEmpty()) {
-            // No heart rate, no step movement, no blood oxygen, no stress and
-            // no calories: nothing to store, but the file is done with.
-            // Advance the stamp.
-            qDebug() << Q_FUNC_INFO << "Garmin: monitor file has no samples, skipping";
-            AmazfishConfig::instance()->setValue(STAMP_MONITOR, stamp);
-            return;
-        }
-        bool saved = true;
-        if (!samples.isEmpty() && !saveMonitorData(samples)) {
-            saved = false;
-        }
-        if (!spo2Samples.isEmpty() && !saveSpo2Data(spo2Samples)) {
-            saved = false;
-        }
-        if (!stressSamples.isEmpty() && !saveStressData(stressSamples)) {
-            saved = false;
-        }
-        if (!caloriesSamples.isEmpty() && !saveDailyCaloriesData(caloriesSamples)) {
-            saved = false;
-        }
-        // Move the stamp only when every domain the file offered is stored.
-        // Otherwise the file is fetched again and the rest can still arrive.
-        if (saved) {
-            AmazfishConfig::instance()->setValue(STAMP_MONITOR, stamp);
-        }
-        return;
-    }
-    if (type == DIR_TYPE_FIT && subType == DIR_SUBTYPE_METRICS) {
-        QVector<GarminVo2maxSample> samples;
-        buildGarminVo2maxSamples(messages, samples);
-        if (samples.isEmpty()) {
-            // Most metrics files hold other metrics and no VO2max reading.
-            // Nothing to store, but the file is done with. Advance the stamp
-            // so it is not fetched again.
-            qDebug() << Q_FUNC_INFO << "Garmin: metrics file has no vo2max reading, skipping";
-            AmazfishConfig::instance()->setValue(STAMP_METRICS, stamp);
-            return;
-        }
-        if (saveVo2maxData(samples)) {
-            AmazfishConfig::instance()->setValue(STAMP_METRICS, stamp);
-        }
-        return;
-    }
-    if (saveActivityMessages(messages)) {
-        AmazfishConfig::instance()->setValue(STAMP_ACTIVITY, stamp);
+    // The watch answers with a file list; the newest activity is what we want from it.
+    if (!mCommunicator->fetchData()) {
+        emit message(tr("An operation is currently running, please try later"));
     }
 }
 
@@ -785,7 +759,7 @@ bool GarminDevice::saveVo2maxData(const QVector<GarminVo2maxSample>& samples, bo
 void GarminDevice::rescanActivityFiles()
 {
     if (!mCommunicator) {
-        qDebug() << Q_FUNC_INFO << "Garmin: no communicator, nothing to rescan";
+        qDebug() << Q_FUNC_INFO << "Garmin: no Communicator, nothing to rescan";
         return;
     }
 
@@ -842,6 +816,7 @@ void GarminDevice::rescanNextFile()
                 } else if (saveMetricsMessages(messages, true)) {
                     ++mRescanSaved;
                 }
+                else qDebug() << Q_FUNC_INFO << "Garmin:" << path << " contains no monitoring or sleep data.";
             }
         }
         const int done = mRescanTotal - mRescanFiles.size();
@@ -853,6 +828,23 @@ void GarminDevice::rescanNextFile()
     qDebug() << Q_FUNC_INFO << "Garmin: rescanned" << mRescanTotal << "files:" << mRescanSaved
              << "saved," << mRescanScanned << "parsed";
     emit message(tr("Rescanned activity files: %1 of %2 saved").arg(mRescanSaved).arg(mRescanScanned));
+}
+
+void GarminDevice::readConfiguration() {
+    auto config = AmazfishConfig::instance();
+    QString devName = QFileInfo(devicePath()).fileName(); // not really a File, but quickest way to get the device name part
+    mConfig.setPreferReliable(config->value(devName + "/PreferReliable").toBool());
+    mConfig.setDownloadData(config->value(devName + "/DownloadData").toBool());
+    mConfig.setKeepDataOnDevice(config->value(devName + "/KeepDataOnDevice").toBool());
+}
+
+void GarminDevice::saveConfiguration() {
+    // For simplicity, we save all device configurations, not only the changed one
+    auto config = AmazfishConfig::instance();
+    QString devName = QFileInfo(devicePath()).fileName(); // not really a File, but quickest way to get the device name part
+    config->setValue(devName + "/PreferReliable" , mConfig.preferReliable());
+    config->setValue(devName + "/DownloadData" , mConfig.downloadData());
+    config->setValue(devName + "/KeepDataOnDevice" , mConfig.keepDataOnDevice());
 }
 
 void GarminDevice::refreshInformation()

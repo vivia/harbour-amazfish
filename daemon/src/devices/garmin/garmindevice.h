@@ -17,9 +17,34 @@
 #include <QObject>
 #include <QSharedPointer>
 
+
+
 class NotificationSpec;
 class GarminNotificationHandler;
 class ProtobufHandler;
+
+// Configuration for Garmin devices
+// There is no GUI for setting these values yet, so we will set some sensible defaults
+// These defaults can be overridden in the individual device files.
+
+
+class GarminDeviceConfig: public QObject {
+
+    Q_OBJECT
+
+public:
+    GarminDeviceConfig();
+    void setPreferReliable(bool reliable);
+    bool preferReliable();
+    void setDownloadData(bool download);
+    bool downloadData();
+    void setKeepDataOnDevice(bool keepondevice);
+    bool keepDataOnDevice();
+private:
+    bool mPreferReliable = false;
+    bool mDownloadData = true;
+    bool mKeepDataOnDevice = true;
+};
 
 class GarminDevice : public AbstractDevice
 {
@@ -30,6 +55,8 @@ public:
 
     Amazfish::Features supportedFeatures() const override;
     Amazfish::DataTypes supportedDataTypes() const override;
+    QVariantMap supportedConfigItems() override;
+    void saveConfigItems(QVariantMap config) override;
     QString deviceType() const override;
     void setPaired() {m_pairing = false;};
     bool isPairing() {return m_pairing;};
@@ -38,16 +65,30 @@ public:
     void fetchData(Amazfish::DataTypes dataTypes) override;
     void rescanActivityFiles() override;
     void incomingCall(const QString &caller) override;
+    void incomingCall(const QString &caller, const QString &number);
     void incomingCallEnded() override;
     void setMusicStatus(bool playing, const QString& title, const QString& artist, const QString& album, int duration = 0, int position = 0) override;
-
+    bool saveActivityMessages(const QVector<GarminFitMessage>& messages);
+    bool saveSleepMessages(const QVector<GarminFitMessage>& messages, bool replace = false);
+    bool saveSleepData(const QVector<GarminSleepSample>& samples, const QDateTime& assessmentStart, int score,
+        bool replace = false);
+    bool saveHrvMessages(const QVector<GarminFitMessage>& messages, bool replace = false);
+    bool saveHrvData(const QVector<GarminHrvSample>& samples, bool replace = false);
+    bool saveMonitorMessages(const QVector<GarminFitMessage>& messages, bool replace = false);
+    bool saveMonitorData(const QVector<GarminMonitorSample>& samples, bool replace = false);
+    bool saveSpo2Data(const QVector<GarminSpo2Sample>& samples, bool replace = false);
+    bool saveStressData(const QVector<GarminStressSample>& samples, bool replace = false);
+    bool saveDailyCaloriesData(const QVector<GarminDailyCaloriesSample>& samples);
+    bool saveMetricsMessages(const QVector<GarminFitMessage>& messages, bool replace = false);
+    bool saveVo2maxData(const QVector<GarminVo2maxSample>& samples, bool replace = false);
     AbstractFirmwareInfo *firmwareInfo(const QByteArray &bytes, const QString &path) override;
     Q_SLOT void authenticated(bool ready);
 
     QString information(Amazfish::Info i) const override;
 
-public slots:
+    GarminDeviceConfig mConfig;
 
+public slots:
     void onPropertiesChanged(QString interface, QVariantMap map, QStringList list);
     void onAnswerCallEvent();
     void onRejectCallEvent();
@@ -65,23 +106,9 @@ private:
     void initialise();
     void onWeatherRequestReceived();
     void sendWeatherToWatch();
-    void onFileParsed(quint8 type, quint8 subType, qint32 stamp, const QVector<GarminFitMessage>& messages);
-    bool saveActivityMessages(const QVector<GarminFitMessage>& messages);
-    // The rescan path passes replace=true. It re-parses files that were saved
-    // before, so rows with the same timestamps are deleted first.
-    bool saveSleepMessages(const QVector<GarminFitMessage>& messages, bool replace = false);
-    bool saveSleepData(const QVector<GarminSleepSample>& samples, const QDateTime& assessmentStart, int score,
-        bool replace = false);
-    bool saveHrvMessages(const QVector<GarminFitMessage>& messages, bool replace = false);
-    bool saveHrvData(const QVector<GarminHrvSample>& samples, bool replace = false);
-    bool saveMonitorMessages(const QVector<GarminFitMessage>& messages, bool replace = false);
-    bool saveMonitorData(const QVector<GarminMonitorSample>& samples, bool replace = false);
-    bool saveSpo2Data(const QVector<GarminSpo2Sample>& samples, bool replace = false);
-    bool saveStressData(const QVector<GarminStressSample>& samples, bool replace = false);
-    bool saveDailyCaloriesData(const QVector<GarminDailyCaloriesSample>& samples);
-    bool saveMetricsMessages(const QVector<GarminFitMessage>& messages, bool replace = false);
-    bool saveVo2maxData(const QVector<GarminVo2maxSample>& samples, bool replace = false);
     void rescanNextFile();
+    void readConfiguration();
+    void saveConfiguration();
     virtual void refreshInformation() override;
 
     QString mPreferredService;

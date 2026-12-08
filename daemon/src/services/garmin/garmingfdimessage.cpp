@@ -202,6 +202,7 @@ void GarminGfdiMessage::parse(const QByteArray& data) {
 void GarminGfdiMessage::parseCurrentTimeRequest(const QByteArray& data)
 {
     qDebug() << Q_FUNC_INFO;
+    mCommunicator->onTimeRequestReceived();
     GarminCurrentTimeMessage mesg(mCommunicator);
     mesg.parse(data);
 }
@@ -404,7 +405,7 @@ QByteArray GfdiMessageGenerator::downloadRequest(quint16 fileIndex, qint32 dataS
     QByteArray m;
     writeU16le(m, fileIndex);
     writeU32le(m, 0);
-    m.append(char(1)); // request type: NEW
+    m.append(char(1)); // request type: 0 = CONTINUE 1 = NEW
     writeU16le(m, 0);
     writeU32le(m, quint32(dataSize));
     m.append(char(0));

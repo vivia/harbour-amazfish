@@ -59,6 +59,7 @@ set(SOURCES
 ./src/devices/pebbledevice.cpp
 ./src/devices/garmin/garmindevice.cpp
 ./src/devices/garmin/epixpro.cpp
+./src/devices/garmin/fenix8.cpp
 ./src/devices/garmin/vivosmart5.cpp
 ./src/devices/pinetimejfdevice.cpp
 ./src/devices/infinitimefirmwareinfo.cpp
@@ -156,7 +157,7 @@ set(SOURCES
 ./src/services/garmin/garminhrvmessage.cpp
 ./src/services/garmin/garminstepsmessage.cpp
 ./src/services/garmin/garminmlr.cpp
-./src/services/garmin/datatransferhandler.cpp
+./src/services/garmin/garminfilehandler.cpp
 ./src/services/garmin/protobuftools.cpp
 ./src/services/pinetimemusicservice.cpp
 ./src/services/pinetimesimpleweatherservice.cpp
@@ -230,6 +231,7 @@ set(HEADERS
 ./src/devices/pebbledevice.h
 ./src/devices/garmin/garmindevice.h
 ./src/devices/garmin/epixpro.h
+./src/devices/garmin/fenix8.h
 ./src/devices/garmin/vivosmart5.h
 ./src/devices/pinetimejfdevice.h
 ./src/devices/infinitimefirmwareinfo.h
@@ -327,8 +329,8 @@ set(HEADERS
 ./src/services/garmin/garminhrvmessage.h
 ./src/services/garmin/garminstepsmessage.h
 ./src/services/garmin/garminmlr.h
-./src/services/garmin/datatransferhandler.h
 ./src/services/garmin/protobuftools.h
+./src/services/garmin/garminfilehandler.h
 ./src/services/pinetimemusicservice.h
 ./src/services/pinetimesimpleweatherservice.h
 ./src/services/uartservice.h
